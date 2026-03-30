@@ -1,4 +1,4 @@
-import io
+import gc
 import math
 import requests
 import numpy as np
@@ -11,9 +11,19 @@ from typing import Optional
 app = FastAPI(title="BuildCost Floor Plan Analyser")
 
 SCALE_RATIO = 100          # 1:100
-DPI = 300
+DPI = 150                  # Reduced from 300 to cut memory usage ~75%
 MM_PER_INCH = 25.4
-PX_PER_MM = DPI / MM_PER_INCH   # pixels per mm at 300 DPI
+PX_PER_MM = DPI / MM_PER_INCH   # pixels per mm at 150 DPI  (~5.9 px/mm)
+MAX_PAGES = 3              # Only process first 3 pages
+
+# Wall detection thresholds
+# Architectural walls are ≥ 0.5 mm on paper; annotation/furniture lines are ≤ 0.2 mm.
+# At 150 DPI, 0.3 mm ≈ 1.8 px — use 3 px erosion kernel to strip thin lines.
+MIN_WALL_THICKNESS_PX = 3
+
+# Minimum wall segment to count: 500 mm real-world at 1:100 = 5 mm on paper.
+# At 150 DPI: 5 mm × PX_PER_MM ≈ 30 px.
+MIN_WALL_LENGTH_PX = int(5 * PX_PER_MM)   # ~30 px
 
 
 class AnalyseRequest(BaseModel):
@@ -53,80 +63,81 @@ def download_pdf(url: str) -> bytes:
         raise HTTPException(status_code=400, detail=f"Failed to download PDF: {e}")
 
 
-def pdf_to_images(pdf_bytes: bytes) -> list[np.ndarray]:
-    """Convert every page of a PDF to a 300-DPI BGR numpy array."""
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    images = []
-    mat = fitz.Matrix(DPI / 72, DPI / 72)   # 72 dpi is PyMuPDF default
-    for page in doc:
-        pix = page.get_pixmap(matrix=mat, colorspace=fitz.csRGB)
-        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
-            pix.height, pix.width, 3
-        )
-        images.append(cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
-    doc.close()
-    return images
-
-
-def detect_lines(img: np.ndarray) -> tuple[list, list]:
+def detect_lines(gray: np.ndarray) -> tuple[list, list]:
     """
-    Return (external_contour_pts, internal_line_segments).
-    Uses Canny + HoughLinesP to find all line segments, then classifies
-    them as external (outer boundary) vs internal.
+    Return (external_contour_pts, internal_wall_segments).
+    Accepts a grayscale (single-channel) image.
+
+    Strategy:
+    1. Binarise (invert: walls become white).
+    2. Erode with MIN_WALL_THICKNESS_PX kernel — thin annotation/furniture lines
+       (< 3 px wide) disappear entirely; thick wall pixels survive.
+    3. Dilate back to restore wall body.
+    4. Morphological close to join fragmented wall segments.
+    5. Largest external contour = building outer boundary (external walls).
+    6. HoughLinesP inside that boundary with MIN_WALL_LENGTH_PX minimum =
+       internal walls only; segments < 500 mm real-world are discarded.
     """
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    # Binarise
+    # Step 1: binarise — dark lines on white paper → white lines on black
     _, thresh = cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY_INV)
-    # Morphological close to join nearby wall pixels
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    closed = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel, iterations=2)
 
-    # Find contours — largest = outer wall boundary
+    # Step 2: erode to strip thin lines (annotations, furniture, dimension lines)
+    wall_kernel = cv2.getStructuringElement(
+        cv2.MORPH_RECT, (MIN_WALL_THICKNESS_PX, MIN_WALL_THICKNESS_PX)
+    )
+    thick_only = cv2.erode(thresh, wall_kernel, iterations=1)
+
+    # Step 3: dilate back to restore approximate wall shape
+    wall_mask = cv2.dilate(thick_only, wall_kernel, iterations=2)
+
+    # Step 4: morphological close to bridge small gaps in wall lines
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    closed = cv2.morphologyEx(wall_mask, cv2.MORPH_CLOSE, close_kernel, iterations=2)
+
+    # Step 5: external contour — largest connected region = building footprint
     contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     contours = sorted(contours, key=cv2.contourArea, reverse=True)
     outer = contours[0] if contours else np.array([])
 
-    # Canny edges for internal lines
-    edges = cv2.Canny(closed, 50, 150, apertureSize=3)
-    # Mask out the outer contour region so we only keep internals
-    mask = np.zeros_like(edges)
+    # Step 6: detect internal wall segments (Hough on thick-line edges, inside boundary)
+    edges = cv2.Canny(wall_mask, 50, 150, apertureSize=3)
     if len(outer):
+        mask = np.zeros_like(edges)
         cv2.drawContours(mask, [outer], -1, 255, thickness=cv2.FILLED)
         edges = cv2.bitwise_and(edges, mask)
 
     lines = cv2.HoughLinesP(
         edges, 1, np.pi / 180,
-        threshold=50,
-        minLineLength=30,
-        maxLineGap=10
+        threshold=40,
+        minLineLength=MIN_WALL_LENGTH_PX,   # discard segments < 500 mm real-world
+        maxLineGap=15,
     )
     segments = []
     if lines is not None:
         for x1, y1, x2, y2 in lines[:, 0]:
-            segments.append((x1, y1, x2, y2))
+            if math.hypot(x2 - x1, y2 - y1) >= MIN_WALL_LENGTH_PX:
+                segments.append((x1, y1, x2, y2))
 
     return outer, segments
 
 
-def longest_annotation_line_px(img: np.ndarray) -> Optional[float]:
+def longest_annotation_line_px(gray: np.ndarray) -> Optional[float]:
     """
-    Heuristic: find the longest thin horizontal or vertical line in the image
-    that could be a dimension/annotation line.  Returns its pixel length.
+    Heuristic: find the longest thin horizontal or vertical line (dimension/annotation).
+    Accepts a grayscale (single-channel) image.
     """
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(gray, 50, 150)
     lines = cv2.HoughLinesP(
         edges, 1, np.pi / 180,
         threshold=40,
         minLineLength=100,
-        maxLineGap=5
+        maxLineGap=5,
     )
     if lines is None:
         return None
     max_len = 0.0
     for x1, y1, x2, y2 in lines[:, 0]:
         length = math.hypot(x2 - x1, y2 - y1)
-        # Keep only near-horizontal or near-vertical lines (annotation lines)
         angle = abs(math.degrees(math.atan2(y2 - y1, x2 - x1)))
         if angle < 10 or angle > 170 or (80 < angle < 100):
             max_len = max(max_len, length)
@@ -135,9 +146,9 @@ def longest_annotation_line_px(img: np.ndarray) -> Optional[float]:
 
 def px_to_metres(px: float, px_per_mm: float, scale: int = SCALE_RATIO) -> float:
     """Convert pixels → real-world metres given scale."""
-    mm_drawing = px / px_per_mm       # mm on paper
-    mm_real = mm_drawing * scale      # mm in reality
-    return round(mm_real / 1000, 3)   # metres
+    mm_drawing = px / px_per_mm
+    mm_real = mm_drawing * scale
+    return round(mm_real / 1000, 3)
 
 
 def contour_perimeter_m(contour: np.ndarray, px_per_mm: float) -> float:
@@ -157,14 +168,11 @@ def internal_wall_length_m(segments: list, px_per_mm: float) -> float:
     return px_to_metres(total_px, px_per_mm)
 
 
-def analyse_page(img: np.ndarray) -> dict:
-    """Analyse a single floor-plan page and return metric measurements."""
-    # Try to establish scale from annotation lines
-    ann_px = longest_annotation_line_px(img)
-    # Fallback: use fixed DPI-based scale
-    effective_px_per_mm = PX_PER_MM  # standard 300 DPI
+def analyse_page(gray: np.ndarray) -> dict:
+    """Analyse a single floor-plan page (grayscale) and return metric measurements."""
+    effective_px_per_mm = PX_PER_MM  # 150 DPI scale
 
-    outer, segments = detect_lines(img)
+    outer, segments = detect_lines(gray)
 
     result = {"perimeter": None, "internalWalls": None, "area": None}
 
@@ -178,6 +186,34 @@ def analyse_page(img: np.ndarray) -> dict:
     return result
 
 
+def analyse_pdf_pages(pdf_bytes: bytes) -> list[dict]:
+    """
+    Convert first MAX_PAGES pages of a PDF to grayscale and analyse each immediately,
+    releasing image memory after each page to stay within Railway 512 MB limit.
+    """
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    mat = fitz.Matrix(DPI / 72, DPI / 72)
+    results = []
+    page_count = min(len(doc), MAX_PAGES)
+
+    for page_num in range(page_count):
+        page = doc[page_num]
+        # Render as grayscale — ~66% less memory than RGB
+        pix = page.get_pixmap(matrix=mat, colorspace=fitz.csGRAY)
+        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+
+        result = analyse_page(img)
+        results.append(result)
+
+        # Release page image memory immediately
+        del img
+        del pix
+        gc.collect()
+
+    doc.close()
+    return results
+
+
 # ---------------------------------------------------------------------------
 # Route
 # ---------------------------------------------------------------------------
@@ -185,12 +221,10 @@ def analyse_page(img: np.ndarray) -> dict:
 @app.post("/analyse-floor-plan", response_model=AnalyseResponse)
 async def analyse_floor_plan(body: AnalyseRequest):
     pdf_bytes = download_pdf(body.pdfUrl)
-    images = pdf_to_images(pdf_bytes)
+    pages = analyse_pdf_pages(pdf_bytes)
 
-    if not images:
+    if not pages:
         raise HTTPException(status_code=422, detail="PDF contains no pages.")
-
-    pages = [analyse_page(img) for img in images]
 
     # Map pages to floors by convention:
     #   page 0 → ground floor
