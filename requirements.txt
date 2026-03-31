@@ -1,7 +1,5 @@
 fastapi
 uvicorn
 pymupdf
-opencv-python-headless
-numpy
 requests
 python-multipart
