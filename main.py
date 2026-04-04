@@ -37,9 +37,16 @@ MIN_KEEP_PT      = real_mm_to_pt(100)   # ≈  2.8 pt  — discard arrows / hatc
 FURNITURE_MIN_PT = real_mm_to_pt(500)   # ≈ 14.2 pt  — furniture rect lower bound
 FURNITURE_MAX_PT = real_mm_to_pt(2500)  # ≈ 70.9 pt  — furniture rect upper bound
 
-ORTHO_TOL_PT = 1.5   # max off-axis deviation (pt) for H/V classification
-SNAP_TOL_PT  = 2.0   # endpoint-snapping radius (pt) for connectivity graph
-MAX_PAGES    = 3
+ORTHO_TOL_PT     = 1.5    # max off-axis deviation (pt) for H/V classification
+SNAP_TOL_PT      = 2.0    # endpoint-snapping radius (pt) for connectivity graph
+MAX_PAGES        = 3
+
+# Dimension annotation detection thresholds
+ARROW_MAX_PT     = 15.0   # max tick-mark length in pt (≈ 5.3 mm paper)
+ENDPOINT_RADIUS  = 3.0    # pt — search radius near line endpoints for tick marks
+TEXT_SEARCH_PT   = 50.0   # pt — radius to find dimension text near annotation lines
+
+PAGE_LOCATION_NAMES = ["ground_floor", "first_floor", "basement"]
 
 
 # ---------------------------------------------------------------------------
@@ -62,11 +69,19 @@ class FloorHeights(BaseModel):
     basement: Optional[float] = None
 
 
+class DimensionAnnotation(BaseModel):
+    value: int
+    unit: str
+    location: str
+
+
 class AnalyseResponse(BaseModel):
     groundFloor: FloorData
     firstFloor: FloorData
     basement: FloorData
     floorHeights: FloorHeights
+    dimensionAnnotations: list[DimensionAnnotation]
+    annotationsFound: bool
     confidence: str
 
 
@@ -111,6 +126,122 @@ def extract_ortho_segments(page) -> list[Seg]:
                     if s:
                         segs.append(s)
     return segs
+
+
+# ---------------------------------------------------------------------------
+# Dimension annotation detection
+# ---------------------------------------------------------------------------
+
+def _extract_all_line_segs(page) -> list[Seg]:
+    """Extract ALL line segments (including diagonals) from drawings."""
+    segs: list[Seg] = []
+    for drawing in page.get_drawings():
+        for item in drawing['items']:
+            if item[0] == 'l':
+                p1, p2 = item[1], item[2]
+                length = math.hypot(p2.x - p1.x, p2.y - p1.y)
+                if length > 0.1:
+                    segs.append((p1.x, p1.y, p2.x, p2.y, length))
+    return segs
+
+
+def _is_diagonal_tick(x1: float, y1: float, x2: float, y2: float,
+                      length: float) -> bool:
+    """
+    True if the line is short and diagonal at ~45° — characteristic of
+    dimension-line tick marks / arrowheads.
+    """
+    if length >= ARROW_MAX_PT:
+        return False
+    dx, dy = abs(x2 - x1), abs(y2 - y1)
+    # Both components must be significant (not axis-aligned)
+    if dx < 0.5 or dy < 0.5:
+        return False
+    angle = math.degrees(math.atan2(dy, dx))
+    # Tick marks typically sit at 30°–60° or 120°–150°
+    return (30.0 <= angle <= 60.0) or (120.0 <= angle <= 150.0)
+
+
+def _has_tick_near_endpoint(x1: float, y1: float, x2: float, y2: float,
+                             tick_segs: list[Seg],
+                             radius: float = ENDPOINT_RADIUS) -> bool:
+    """Return True if either endpoint of a segment has a tick mark within *radius* pt."""
+    for ex, ey in [(x1, y1), (x2, y2)]:
+        for tx1, ty1, tx2, ty2, _ in tick_segs:
+            for tx, ty in [(tx1, ty1), (tx2, ty2)]:
+                if math.hypot(tx - ex, ty - ey) <= radius:
+                    return True
+    return False
+
+
+def find_dimension_annotations(
+        page, ortho_segs: list[Seg], location: str
+) -> tuple[set[int], list[dict]]:
+    """
+    Identify dimension (annotation) lines among *ortho_segs* and extract
+    nearby numeric text values.
+
+    Returns:
+        dim_indices  — set of indices into ortho_segs that are annotation lines
+        annotations  — list of {"value": int, "unit": "mm", "location": str}
+    """
+    all_segs = _extract_all_line_segs(page)
+    tick_segs = [s for s in all_segs if _is_diagonal_tick(*s)]
+
+    dim_indices: set[int] = set()
+    dim_line_segs: list[Seg] = []
+
+    for i, seg in enumerate(ortho_segs):
+        x1, y1, x2, y2, _ = seg
+        if _has_tick_near_endpoint(x1, y1, x2, y2, tick_segs):
+            dim_indices.add(i)
+            dim_line_segs.append(seg)
+
+    if not dim_line_segs:
+        return dim_indices, []
+
+    # Extract numeric text near dimension lines
+    annotations: list[dict] = []
+    seen_values: set[tuple] = set()   # deduplicate (value, approx_pos)
+
+    try:
+        text_dict = page.get_text("dict")
+        for block in text_dict.get("blocks", []):
+            if block.get("type") != 0:      # 0 = text block
+                continue
+            for line_block in block.get("lines", []):
+                for span in line_block.get("spans", []):
+                    raw = span.get("text", "").strip()
+                    # Accept plain integers only (e.g. "3600", "5100")
+                    if not raw.isdigit():
+                        continue
+                    value = int(raw)
+                    if value < 100 or value > 100_000:   # plausible mm range
+                        continue
+                    bbox = span.get("bbox")
+                    if not bbox:
+                        continue
+                    tx = (bbox[0] + bbox[2]) / 2
+                    ty = (bbox[1] + bbox[3]) / 2
+
+                    # Check distance to the midpoint of each dimension line
+                    for dx1, dy1, dx2, dy2, _ in dim_line_segs:
+                        mx = (dx1 + dx2) / 2
+                        my = (dy1 + dy2) / 2
+                        if math.hypot(tx - mx, ty - my) <= TEXT_SEARCH_PT:
+                            key = (value, round(tx / 5), round(ty / 5))
+                            if key not in seen_values:
+                                seen_values.add(key)
+                                annotations.append({
+                                    "value": value,
+                                    "unit": "mm",
+                                    "location": location,
+                                })
+                            break
+    except Exception:
+        pass
+
+    return dim_indices, annotations
 
 
 # ---------------------------------------------------------------------------
@@ -275,33 +406,47 @@ def polygon_perimeter(pts: list[tuple[float, float]]) -> float:
 # Per-page analysis
 # ---------------------------------------------------------------------------
 
-def analyse_page(page) -> dict:
+def analyse_page(page, location: str = "ground_floor") -> dict:
     """
     Extract vector drawings from a PyMuPDF page and return:
-      perimeter (m), internalWalls (m), area (m²).
+      perimeter (m), internalWalls (m), area (m²),
+      dimensionAnnotations (list), annotationsFound (bool).
     """
-    # 1. Extract all H/V segments; keep only those ≥ 500 mm real-world
+    # 1. Extract all H/V segments
     all_segs = extract_ortho_segments(page)
-    wall_segs = [s for s in all_segs if s[4] >= MIN_WALL_PT]
+
+    # 2. Detect and remove dimension annotation lines from wall candidates
+    dim_indices, annotations = find_dimension_annotations(page, all_segs, location)
+    clean_segs = [s for i, s in enumerate(all_segs) if i not in dim_indices]
+
+    # 3. Keep only segments ≥ 500 mm real-world for wall analysis
+    wall_segs = [s for s in clean_segs if s[4] >= MIN_WALL_PT]
 
     if not wall_segs:
-        return {"perimeter": None, "internalWalls": None, "area": None}
+        return {
+            "perimeter": None, "internalWalls": None, "area": None,
+            "dimensionAnnotations": annotations,
+            "annotationsFound": len(annotations) > 0,
+        }
 
-    # 2. Detect furniture to exclude from internal-wall count
+    # 4. Detect furniture to exclude from internal-wall count
     furniture = detect_furniture_rects(page)
 
-    # 3. Build graph and find connected components
+    # 5. Build graph and find connected components
     coords, adj = build_graph(wall_segs)
     components = connected_components(adj)
     if not components:
-        return {"perimeter": None, "internalWalls": None, "area": None}
+        return {
+            "perimeter": None, "internalWalls": None, "area": None,
+            "dimensionAnnotations": annotations,
+            "annotationsFound": len(annotations) > 0,
+        }
 
-    # 4. Largest component (by node count) = outer-wall contour
+    # 6. Largest component (by node count) = outer-wall contour
     outer_comp = max(components, key=len)
 
-    # 5. Trace the outer polygon
+    # 7. Trace the outer polygon
     outer_nodes = outer_comp & set(coords.keys())
-    # Start from the top-left node (min x, then min y)
     start = min(outer_nodes, key=lambda k: (coords[k][0], coords[k][1]))
     sub_adj: dict[SnapKey, list[SnapKey]] = {
         n: [nb for nb in adj[n] if nb in outer_comp]
@@ -309,7 +454,11 @@ def analyse_page(page) -> dict:
     }
     outer_pts = trace_polygon(start, sub_adj, coords)
 
-    result: dict = {"perimeter": None, "internalWalls": None, "area": None}
+    result: dict = {
+        "perimeter": None, "internalWalls": None, "area": None,
+        "dimensionAnnotations": annotations,
+        "annotationsFound": len(annotations) > 0,
+    }
 
     if len(outer_pts) >= 3:
         result["perimeter"] = pt_to_real_m(polygon_perimeter(outer_pts))
@@ -324,8 +473,7 @@ def analyse_page(page) -> dict:
             result["perimeter"] = pt_to_real_m(2 * (w + h))
             result["area"]      = pt2_to_real_m2(w * h)
 
-    # 6. Internal walls: segments whose endpoints are NOT in the outer component
-    #    and are not enclosed in a furniture rectangle
+    # 8. Internal walls: segments not in outer component, not in furniture
     inner_segs = [
         s for s in wall_segs
         if _snap(s[0], s[1]) not in outer_comp
@@ -356,7 +504,8 @@ def analyse_pdf_pages(pdf_bytes: bytes) -> list[dict]:
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     results = []
     for page_num in range(min(len(doc), MAX_PAGES)):
-        results.append(analyse_page(doc[page_num]))
+        location = PAGE_LOCATION_NAMES[page_num] if page_num < len(PAGE_LOCATION_NAMES) else f"page_{page_num}"
+        results.append(analyse_page(doc[page_num], location=location))
         gc.collect()
     doc.close()
     return results
@@ -381,6 +530,12 @@ async def analyse_floor_plan(body: AnalyseRequest):
     first  = get_page(1)
     bsmt   = get_page(2)
 
+    # Collect all annotations across pages
+    all_annotations: list[DimensionAnnotation] = []
+    for page_data in pages:
+        for ann in page_data.get("dimensionAnnotations", []):
+            all_annotations.append(DimensionAnnotation(**ann))
+
     return AnalyseResponse(
         groundFloor=FloorData(
             perimeter=ground.get("perimeter"),
@@ -398,6 +553,8 @@ async def analyse_floor_plan(body: AnalyseRequest):
             area=bsmt.get("area"),
         ),
         floorHeights=FloorHeights(ground=2.4, first=2.4, basement=2.2),
+        dimensionAnnotations=all_annotations,
+        annotationsFound=len(all_annotations) > 0,
         confidence="medium",
     )
 
