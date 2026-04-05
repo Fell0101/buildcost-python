@@ -104,10 +104,32 @@ def _ortho_seg(x1: float, y1: float, x2: float, y2: float) -> Optional[Seg]:
     return (x1, y1, x2, y2, length)
 
 
+def _is_black_line(color) -> bool:
+    """
+    Return True only for lines whose stroke colour is close to black.
+    Accepts a PyMuPDF colour tuple (r, g, b) with values in [0, 1], or None.
+
+    Pass:   all channels < 0.4  (near-black, dark grey)
+    Reject: blue  — R < 0.3, G < 0.3, B > 0.5
+    Reject: red   — R > 0.5, G < 0.3, B < 0.3
+    Reject: None  (no stroke colour — treat as non-structural)
+    """
+    if color is None:
+        return False
+    # Expect a 3-tuple; handle greyscale scalar too
+    if isinstance(color, (int, float)):
+        return color < 0.4
+    r, g, b = color[0], color[1], color[2]
+    return r < 0.4 and g < 0.4 and b < 0.4
+
+
 def extract_ortho_segments(page) -> list[Seg]:
-    """Extract all horizontal and vertical line segments from page drawings."""
+    """Extract all horizontal and vertical line segments from page drawings,
+    keeping only near-black strokes (filters out blue/red annotation colours)."""
     segs: list[Seg] = []
     for drawing in page.get_drawings():
+        if not _is_black_line(drawing.get('color')):
+            continue
         for item in drawing['items']:
             if item[0] == 'l':                      # explicit line segment
                 p1, p2 = item[1], item[2]
